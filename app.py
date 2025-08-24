@@ -11,9 +11,13 @@ import re
 
 import nltk
 from nltk.sentiment import SentimentIntensityAnalyzer
+from nltk.tokenize import sent_tokenize, word_tokenize
+from nltk.corpus import stopwords
+from nltk.stem import PorterStemmer
 
 import plotly.express as px
-from sklearn.feature_extraction.text import CountVectorizer
+from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 from wordcloud import WordCloud
 import matplotlib.pyplot as plt
 
@@ -24,6 +28,17 @@ try:
     _ = nltk.data.find('sentiment/vader_lexicon.zip')
 except LookupError:
     nltk.download('vader_lexicon')
+
+# Download additional NLTK data for summarization
+try:
+    _ = nltk.data.find('tokenizers/punkt')
+except LookupError:
+    nltk.download('punkt')
+
+try:
+    _ = nltk.data.find('corpora/stopwords')
+except LookupError:
+    nltk.download('stopwords')
 
 SIA = SentimentIntensityAnalyzer()
 
@@ -49,24 +64,64 @@ def fetch_google_news(topics: List[str], per_topic: int = 30) -> pd.DataFrame:
                         break
                     except Exception:
                         pass
+            
+            # Extract source title
             source_title = ''
             try:
                 if hasattr(entry, 'source') and entry.source and 'title' in entry.source:
                     source_title = entry.source['title']
             except Exception:
                 source_title = ''
+            
+            # Extract summary and image using comprehensive RSS field checking
             summary = ''
+            image_url = ''
             try:
-                summary = re.sub('<.*?>', '', entry.get('summary', '') or '')
+                # Clean HTML tags from summary first
+                raw_summary = entry.get('summary', '') or ''
+                summary = re.sub('<.*?>', '', raw_summary).strip()
+                
+                # Extract image URL from various RSS fields (priority order)
+                # 1. media_content - Modern RSS standard for media attachments
+                if entry.get('media_content') and len(entry['media_content']) > 0:
+                    image_url = entry['media_content'][0].get('url', '')
+                
+                # 2. media_thumbnail - Thumbnail versions of media
+                elif entry.get('media_thumbnail') and len(entry['media_thumbnail']) > 0:
+                    image_url = entry['media_thumbnail'][0].get('url', '')
+                
+                # 3. enclosures - Traditional RSS field for attachments (check for image types)
+                elif entry.get('enclosures'):
+                    for enclosure in entry['enclosures']:
+                        if enclosure.get('type', '').startswith('image/'):
+                            image_url = enclosure.get('href', '')
+                            break
+                
+                # 4. links - General links field (filter for image types)
+                elif entry.get('links'):
+                    for link in entry['links']:
+                        if link.get('type', '').startswith('image/'):
+                            image_url = link.get('href', '')
+                            break
+                
+                # 5. Fallback: Extract from HTML summary if no RSS image fields
+                if not image_url and raw_summary:
+                    img_match = re.search(r'<img[^>]+src="([^"]+)"', raw_summary)
+                    if img_match:
+                        image_url = img_match.group(1)
+                
             except Exception:
                 summary = ''
+                image_url = ''
+            
             records.append({
                 'topic': topic,
                 'title': entry.get('title', '').strip(),
                 'link': entry.get('link', '').strip(),
                 'published_at': dt,
                 'source': source_title,
-                'summary': summary
+                'summary': summary,
+                'image_url': image_url.strip() if image_url else ''
             })
     df = pd.DataFrame.from_records(records)
     if df.empty:
@@ -95,43 +150,183 @@ def add_sentiment(df: pd.DataFrame) -> pd.DataFrame:
 def sentiment_colors() -> dict:
     return {'positive': '#22c55e', 'neutral': '#94a3b8', 'negative': '#ef4444'}
 
-def render_article(row: pd.Series):
+def render_article(row: pd.Series, index: int):
     colors = sentiment_colors()
     badge = row.get('sentiment', 'neutral')
     color = colors.get(badge, '#94a3b8')
     date_txt = ''
     try:
         if pd.notnull(row.get('published_at')):
-            date_txt = row['published_at'].strftime('%Y-%m-%d %H:%M UTC')
+            date_txt = row['published_at'].strftime('%B %d, %Y at %H:%M')
     except Exception:
-        date_txt = ''
+        date_txt = 'Date unavailable'
+    
+    # Use extracted image URL or fallback to styled placeholder
+    image_url = row.get('image_url', '').strip()
+    if image_url:
+        thumbnail_html = f'<img src="{image_url}" style="width:150px;height:100px;object-fit:cover;border-radius:8px;" alt="Article thumbnail" onerror="this.style.display=\'none\'; this.nextElementSibling.style.display=\'flex\';">'
+        fallback_html = f'<div style="width:150px;height:100px;background:linear-gradient(135deg, #374151, #4B5563);border-radius:8px;display:none;align-items:center;justify-content:center;color:#9CA3AF;font-size:12px;text-align:center;line-height:1.3;padding:8px;box-sizing:border-box;"><div>📰<br>News<br>Image</div></div>'
+        thumbnail_section = f'{thumbnail_html}{fallback_html}'
+    else:
+        thumbnail_section = f'<div style="width:150px;height:100px;background:linear-gradient(135deg, #374151, #4B5563);border-radius:8px;display:flex;align-items:center;justify-content:center;color:#9CA3AF;font-size:12px;text-align:center;line-height:1.3;padding:8px;box-sizing:border-box;"><div>📰<br>News<br>Image</div></div>'
+    
+    # Clean title and create truly distinct summary
+    title = row.get('title', 'Untitled').strip()
+    raw_summary = row.get('summary', '').strip()
+    source = row.get('source', 'Unknown Source')
+    topic = row.get('topic', '').strip()
+    
+    # Create intelligent summary points that are different from headline
+    summary_points = ai_generate_summary(title, raw_summary, topic, source)
+    
+    summary_html = '<br>'.join(summary_points)
+    
     st.markdown(f"""
-<div style='padding:12px;border:1px solid #e5e7eb;border-radius:10px;margin-bottom:10px;background:#0b0f19;'>
-  <div style='display:flex;gap:10px;align-items:center;flex-wrap:wrap;'>
-    <span style='background:{color};color:white;font-weight:600;padding:2px 8px;border-radius:999px;text-transform:capitalize;font-size:12px;'>{badge}</span>
-    <span style='color:#e5e7eb;font-size:12px;'>{date_txt}</span>
-    <span style='color:#9ca3af;font-size:12px;'> {row.get('source','')}</span>
+<div style='display:flex;gap:16px;padding:20px;border:1px solid #374151;border-radius:12px;margin-bottom:16px;background:#1F2937;box-shadow:0 4px 6px -1px rgba(0, 0, 0, 0.1);'>
+  <div style='flex-shrink:0;'>
+    {thumbnail_section}
   </div>
-  <div style='margin-top:6px;'>
-    <a href='{row.get('link','')}' target='_blank' style='color:#60a5fa;text-decoration:none;font-size:16px;font-weight:600;'>{row.get('title','')}</a>
+  <div style='flex:1;display:flex;flex-direction:column;gap:8px;'>
+    <div style='display:flex;gap:12px;align-items:center;flex-wrap:wrap;'>
+      <span style='background:{color};color:white;font-weight:600;padding:4px 12px;border-radius:20px;text-transform:uppercase;font-size:11px;letter-spacing:0.5px;'>{badge}</span>
+      <span style='color:#9CA3AF;font-size:13px;font-weight:500;'>{source}</span>
+      <span style='color:#6B7280;font-size:12px;'>• {date_txt}</span>
+    </div>
+    <div>
+      <h3 style='margin:0;font-size:18px;font-weight:700;line-height:1.4;color:#F9FAFB;'>
+        <a href='{row.get('link','')}' target='_blank' style='color:#60A5FA;text-decoration:none;'>{title}</a>
+      </h3>
+    </div>
+    <div style='margin:8px 0;color:#D1D5DB;font-size:14px;line-height:1.5;'>
+      {summary_html}
+    </div>
+    <div style='margin-top:auto;padding-top:8px;'>
+      <a href='{row.get('link','')}' target='_blank' style='color:#3B82F6;text-decoration:none;font-size:13px;font-weight:600;'>Read Full Article →</a>
+    </div>
   </div>
 </div>
-""" , unsafe_allow_html=True)
+""", unsafe_allow_html=True)
+
+@st.cache_data(ttl=600)
+def ai_generate_summary(title: str, content: str, topic: str = '', source: str = '') -> List[str]:
+    """
+    Generate intelligent summary points using TF-IDF and extractive summarization
+    """
+    if not content or len(content) < 50:
+        return [
+            f"• Breaking news coverage from {source}" if source else "• Breaking news story",
+            f"• Related to {topic} developments" if topic else "• Click to read full details"
+        ]
+    
+    try:
+        # Tokenize into sentences
+        sentences = sent_tokenize(content)
+        if len(sentences) < 2:
+            return [f"• {content[:100]}..." if len(content) > 100 else f"• {content}"]
+        
+        # Remove title similarity to avoid repetition
+        title_words = set(word_tokenize(title.lower()))
+        filtered_sentences = []
+        
+        for sent in sentences:
+            sent_words = set(word_tokenize(sent.lower()))
+            # Calculate overlap with title
+            overlap = len(title_words.intersection(sent_words))
+            overlap_ratio = overlap / max(len(title_words), 1)
+            
+            # Keep sentences with low title overlap and good length
+            if overlap_ratio < 0.6 and len(sent.split()) > 8:
+                filtered_sentences.append(sent.strip())
+        
+        if len(filtered_sentences) < 2:
+            filtered_sentences = sentences[:3]  # Fallback to first few sentences
+        
+        # Use TF-IDF to rank sentences by importance
+        if len(filtered_sentences) >= 2:
+            vectorizer = TfidfVectorizer(
+                stop_words='english',
+                max_features=100,
+                ngram_range=(1, 2)
+            )
+            
+            try:
+                tfidf_matrix = vectorizer.fit_transform(filtered_sentences)
+                # Calculate sentence scores based on average TF-IDF values
+                sentence_scores = np.mean(tfidf_matrix.toarray(), axis=1)
+                
+                # Get top 2 sentences
+                top_indices = np.argsort(sentence_scores)[-2:][::-1]
+                summary_points = []
+                
+                for idx in top_indices:
+                    sentence = filtered_sentences[idx]
+                    if len(sentence) > 120:
+                        sentence = sentence[:120] + "..."
+                    summary_points.append(f"• {sentence}")
+                
+                return summary_points[:2]
+                
+            except Exception:
+                # Fallback to first two filtered sentences
+                summary_points = []
+                for sent in filtered_sentences[:2]:
+                    if len(sent) > 120:
+                        sent = sent[:120] + "..."
+                    summary_points.append(f"• {sent}")
+                return summary_points
+        
+        # Final fallback
+        return [
+            f"• Latest update in {topic} sector" if topic else "• Breaking news development",
+            f"• Full coverage available from {source}" if source else "• Read full article for details"
+        ]
+        
+    except Exception:
+        # Error fallback
+        return [
+            f"• New development reported by {source}" if source else "• Recent news update",
+            f"• Related to {topic} industry" if topic else "• Click to read full story"
+        ]
 
 def make_keyword_chart(df: pd.DataFrame):
     texts = df['title'].fillna('').tolist()
     if not any(texts):
         st.info('No text available for keyword analytics.')
         return
-    cv = CountVectorizer(stop_words='english', ngram_range=(1,1), max_df=0.85)
-    X = cv.fit_transform(texts)
-    freqs = np.asarray(X.sum(axis=0)).ravel()
-    vocab = np.array(cv.get_feature_names_out())
-    idx = np.argsort(freqs)[::-1][:20]
-    top_df = pd.DataFrame({'term': vocab[idx], 'count': freqs[idx]})
-    fig = px.bar(top_df, x='term', y='count', title='Top Keywords', text='count', height=320)
-    fig.update_layout(margin=dict(l=10,r=10,t=50,b=10))
-    st.plotly_chart(fig, use_container_width=True)
+    
+    try:
+        from sklearn.feature_extraction.text import CountVectorizer
+        cv = CountVectorizer(stop_words='english', ngram_range=(1,1), max_df=0.85)
+        X = cv.fit_transform(texts)
+        freqs = np.asarray(X.sum(axis=0)).ravel()
+        vocab = np.array(cv.get_feature_names_out())
+        idx = np.argsort(freqs)[::-1][:20]
+        top_df = pd.DataFrame({'term': vocab[idx], 'count': freqs[idx]})
+        fig = px.bar(top_df, x='term', y='count', title='Top Keywords', text='count', height=320)
+        fig.update_layout(margin=dict(l=10,r=10,t=50,b=10))
+        st.plotly_chart(fig, use_container_width=True)
+    except ImportError:
+        st.error("scikit-learn is required for keyword analytics. Please install it with: pip install scikit-learn")
+    except Exception as e:
+        st.error(f"Error generating keyword chart: {str(e)}")
+        # Fallback: show simple word frequency
+        try:
+            all_words = ' '.join(texts).lower().split()
+            word_counts = {}
+            for word in all_words:
+                if len(word) > 3 and word.isalpha():
+                    word_counts[word] = word_counts.get(word, 0) + 1
+            
+            if word_counts:
+                top_words = sorted(word_counts.items(), key=lambda x: x[1], reverse=True)[:10]
+                fallback_df = pd.DataFrame(top_words, columns=['term', 'count'])
+                fig = px.bar(fallback_df, x='term', y='count', title='Top Keywords (Fallback)', text='count', height=320)
+                fig.update_layout(margin=dict(l=10,r=10,t=50,b=10))
+                st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.info('No keywords found.')
+        except Exception:
+            st.info('Keyword analytics temporarily unavailable.')
 
 def make_sentiment_chart(df: pd.DataFrame):
     if df.empty or 'sentiment' not in df:
@@ -194,8 +389,8 @@ def app():
             st.warning('No results found. Try different topics.')
         else:
             st.subheader('Top 10 Recent Headlines')
-            for _, row in df.iterrows():
-                render_article(row)
+            for idx, row in df.iterrows():
+                render_article(row, idx)
             st.divider()
             st.subheader('Insights')
             c1, c2 = st.columns([1,1])
